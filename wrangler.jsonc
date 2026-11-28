@@ -2,7 +2,7 @@
   // One environment per X account. Copy the "mannuferrero" block for a new client,
   // change name / routes / vars, then set that env's secrets.
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "x-cleaner",
+  "name": "x-purge",
   "main": "src/index.js",
   "compatibility_date": "2026-11-01",
   "workers_dev": false,
@@ -12,7 +12,7 @@
 
   "env": {
     "mannuferrero": {
-      "name": "x-cleaner-mannuferrero",
+      "name": "x-purge-mannuferrero",
       "routes": [{ "pattern": "temp.ayomide.co", "custom_domain": true }],
       "durable_objects": { "bindings": [{ "name": "CLEANER", "class_name": "Cleaner" }] },
       "vars": {

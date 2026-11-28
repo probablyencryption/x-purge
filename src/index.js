@@ -1,4 +1,4 @@
-// x-cleaner — paced, official-API-only X post deletion on Cloudflare Workers.
+// x-purge — paced, official-API-only X post deletion on Cloudflare Workers.
 // One deployment = one X account. Reuse by changing env vars + secrets.
 import { DurableObject } from "cloudflare:workers";
 
@@ -508,7 +508,7 @@ export class Cleaner extends DurableObject {
 // ---------------------------------------------------------------- dashboard
 function page(authed, c, nonce, missing) {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="robots" content="noindex,nofollow"><title>x-cleaner · @${c.username}</title>
+<meta name="robots" content="noindex,nofollow"><title>x-purge · @${c.username}</title>
 <style>
 :root{--bg:#0b0d10;--fg:#e8eaed;--mut:#8b929b;--line:#1f242b;--card:#12161b;--acc:#4da3ff;--ok:#3ecf8e;--warn:#f5a524;--bad:#ff5d5d}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif}
@@ -527,7 +527,7 @@ input{background:#0b0d10;border:1px solid #2a313a;color:var(--fg);border-radius:
 .e-warn{color:var(--warn)}.e-error{color:var(--bad)}.note{border-left:3px solid var(--warn);padding-left:10px}.bad{border-left-color:var(--bad)}
 ol{padding-left:20px;margin:6px 0}li{margin:3px 0}.hide{display:none}
 </style></head><body><main>
-<div class="row sp"><h1>x-cleaner <span class="mut">@${c.username}</span></h1><span id="phase" class="pill">…</span></div>
+<div class="row sp"><h1>x-purge <span class="mut">@${c.username}</span></h1><span id="phase" class="pill">…</span></div>
 ${missing.length ? `<div class="card note bad">Missing config: ${missing.join(", ")}</div>` : ""}
 ${!authed ? `<div class="card"><p>Sign in with the X account <b>@${c.username}</b>. Any other account is rejected.</p><a class="btn pri" href="/auth/login">Sign in with X</a></div>` : `
 <div id="reason" class="card note hide"></div>
