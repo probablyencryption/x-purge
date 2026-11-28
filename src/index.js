@@ -85,7 +85,23 @@ function getCookie(req, name) {
   return null;
 }
 const setCookie = (n, v, maxAge) => `${n}=${encodeURIComponent(v)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${maxAge}`;
-const basicAuth = (env) => "Basic " + btoa(`${encodeURIComponent(env.X_CLIENT_ID)}:${encodeURIComponent(env.X_CLIENT_SECRET)}`);
+const clientId = (env) => String(env.X_CLIENT_ID || "").trim();
+const basicAuth = (env) => "Basic " + btoa(`${clientId(env)}:${String(env.X_CLIENT_SECRET || "").trim()}`);
+
+// Token endpoint call. Confidential client (Basic auth) first; if X rejects the client
+// auth as unauthorized_client, retry as a public client (client_id in body, no secret).
+async function tokenRequest(env, apiBase, params) {
+  const body = new URLSearchParams({ ...params, client_id: clientId(env) }).toString();
+  const ct = { "content-type": "application/x-www-form-urlencoded" };
+  const url = `${apiBase}/2/oauth2/token`;
+  const r = await fetch(url, { method: "POST", headers: { ...ct, authorization: basicAuth(env) }, body });
+  const j = await r.json().catch(() => ({}));
+  if (r.ok || r.status !== 401 || j.error !== "unauthorized_client") return { ok: r.ok, status: r.status, j, mode: "confidential" };
+  const r2 = await fetch(url, { method: "POST", headers: ct, body });
+  const j2 = await r2.json().catch(() => ({}));
+  if (r2.ok) return { ok: true, status: r2.status, j: j2, mode: "public" };
+  return { ok: false, status: r.status, j: { confidential: j, public_retry: { status: r2.status, ...j2 } }, mode: "failed" };
+}
 
 // ---------------------------------------------------------------- time windows
 function hours(c) { const m = /^(\d{1,2})-(\d{1,2})$/.exec(c.activeHours); return m ? [+m[1], +m[2]] : null; }
@@ -154,7 +170,7 @@ async function login(env, c) {
   const state = randB64u(16), verifier = randB64u(48);
   const challenge = b64u(await crypto.subtle.digest("SHA-256", enc.encode(verifier)));
   const p = new URLSearchParams({
-    response_type: "code", client_id: env.X_CLIENT_ID, redirect_uri: `${c.publicUrl}/auth/callback`,
+    response_type: "code", client_id: clientId(env), redirect_uri: `${c.publicUrl}/auth/callback`,
     scope: SCOPES, state, code_challenge: challenge, code_challenge_method: "S256",
   });
   const tok = await signTok(env.SESSION_SECRET, { state, verifier, exp: now() + 10 * MIN });
@@ -167,16 +183,13 @@ async function callback(req, env, c, stub) {
   const o = await verifyTok(env.SESSION_SECRET, getCookie(req, "oauth"));
   if (!o || o.state !== url.searchParams.get("state")) return text("State mismatch or expired. Go back and sign in again.", 400);
 
-  const r = await fetch(`${c.api}/2/oauth2/token`, {
-    method: "POST",
-    headers: { "content-type": "application/x-www-form-urlencoded", authorization: basicAuth(env) },
-    body: new URLSearchParams({
-      grant_type: "authorization_code", code: url.searchParams.get("code") || "",
-      redirect_uri: `${c.publicUrl}/auth/callback`, code_verifier: o.verifier,
-    }),
+  const tr = await tokenRequest(env, c.api, {
+    grant_type: "authorization_code", code: url.searchParams.get("code") || "",
+    redirect_uri: `${c.publicUrl}/auth/callback`, code_verifier: o.verifier,
   });
-  const t = await r.json().catch(() => ({}));
-  if (!r.ok || !t.access_token) return text(`Token exchange failed (${r.status}): ${JSON.stringify(t)}`, 502);
+  const t = tr.j;
+  if (!tr.ok || !t.access_token)
+    return text(`Token exchange failed (${tr.status}): ${JSON.stringify(t)}\n\nCheck in the X developer console: OAuth 2.0 Client ID/Secret (not API Key/Secret), app type Web App, callback ${c.publicUrl}/auth/callback.`, 502);
   if (!t.refresh_token) return text("No refresh token returned — offline.access scope missing on the X App.", 502);
 
   const me = await fetch(`${c.api}/2/users/me?user.fields=public_metrics`, { headers: { authorization: `Bearer ${t.access_token}` } });
@@ -246,13 +259,9 @@ export class Cleaner extends DurableObject {
     if (!s) throw new AuthError("Not connected");
     const t = await decrypt(this.env.TOKEN_ENC_KEY, s);
     if (!force && t.exp - now() > 5 * MIN) return t.access;
-    const r = await fetch(`${this.c.api}/2/oauth2/token`, {
-      method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded", authorization: basicAuth(this.env) },
-      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: t.refresh }),
-    });
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok || !j.access_token) throw new AuthError(`Token refresh failed (${r.status} ${j.error || ""})`);
+    const tr = await tokenRequest(this.env, this.c.api, { grant_type: "refresh_token", refresh_token: t.refresh });
+    const j = tr.j;
+    if (!tr.ok || !j.access_token) throw new AuthError(`Token refresh failed (${tr.status} ${JSON.stringify(j).slice(0, 200)})`);
     await this.saveTokens({ access: j.access_token, refresh: j.refresh_token || t.refresh, exp: now() + (j.expires_in || 7200) * 1000 });
     return j.access_token;
   }
