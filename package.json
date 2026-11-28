@@ -1,0 +1,13 @@
+{
+  "name": "x-purge",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Paced, official-API-only X post deletion on Cloudflare Workers + Durable Objects",
+  "scripts": {
+    "dev": "wrangler dev --env mannuferrero --local",
+    "deploy": "wrangler deploy --env mannuferrero",
+    "mock": "node test/mock-x-api.mjs"
+  },
+  "devDependencies": { "wrangler": "^4.169.0" }
+}

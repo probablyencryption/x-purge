@@ -1,0 +1,4 @@
+X_CLIENT_ID=
+X_CLIENT_SECRET=
+TOKEN_ENC_KEY=   # openssl rand -base64 32 | tr '+/' '-_' | tr -d '='
+SESSION_SECRET=  # openssl rand -hex 32

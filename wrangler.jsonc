@@ -1,0 +1,34 @@
+{
+  // One environment per X account. Copy the "mannuferrero" block for a new client,
+  // change name / routes / vars, then set that env's secrets.
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "x-cleaner",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": false,
+  "observability": { "enabled": true },
+  "durable_objects": { "bindings": [{ "name": "CLEANER", "class_name": "Cleaner" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Cleaner"] }],
+
+  "env": {
+    "mannuferrero": {
+      "name": "x-cleaner-mannuferrero",
+      "routes": [{ "pattern": "temp.ayomide.co", "custom_domain": true }],
+      "durable_objects": { "bindings": [{ "name": "CLEANER", "class_name": "Cleaner" }] },
+      "vars": {
+        "ALLOWED_X_USERNAME": "MannuFerrero",
+        "PUBLIC_URL": "https://temp.ayomide.co",
+        "KEEP_OLDEST": "10",
+        "TARGET_DAYS": "7",
+        "MAX_PER_15MIN": "5",
+        "ACTIVE_HOURS": "07-23",
+        "TIMEZONE": "Africa/Lagos",
+        "RATE_REMAINING_FLOOR": "45",
+        "COST_PER_DELETE": "0.01",
+        "COST_PER_READ": "0.001"
+      }
+      // secrets (wrangler secret put <NAME> --env mannuferrero):
+      //   X_CLIENT_ID  X_CLIENT_SECRET  TOKEN_ENC_KEY  SESSION_SECRET
+    }
+  }
+}
