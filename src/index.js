@@ -624,7 +624,7 @@ ol{padding-left:20px;margin:6px 0}li{margin:3px 0}.hide{display:none}
 </style></head><body><main>
 <div class="row sp"><h1>x-purge <span class="mut" id="who"></span></h1><span id="phase" class="pill">…</span></div>
 ${missing.length ? `<div class="card note bad">Service not configured.</div>` : ""}
-${!authed ? `<div class="card"><p>Sign in with the authorized X account for this deployment. Unauthorized accounts are rejected, and repeated failed attempts are rate-limited and then blocked.</p><a class="btn pri" href="/auth/login">Sign in with X</a></div>` : `
+${!authed ? `<div class="card"><p>Sign in with the authorized X account for this deployment. Unauthorized accounts are rejected.</p><a class="btn pri" href="/auth/login">Sign in with X</a></div>` : `
 <div id="reason" class="card note hide"></div>
 <div class="card"><div class="grid">
 <div><div class="k">Deleted</div><div class="v" id="deleted">–</div></div>
