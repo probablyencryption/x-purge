@@ -20,10 +20,11 @@
         "PUBLIC_URL": "https://temp.ayomide.co",
         "KEEP_OLDEST": "10",
         "TARGET_DAYS": "7",
-        "MAX_PER_15MIN": "5",
+        "MAX_PER_15MIN": "10",
+        "PACE_MODE": "cap",
         "ACTIVE_HOURS": "07-23",
         "TIMEZONE": "Africa/Lagos",
-        "RATE_REMAINING_FLOOR": "45",
+        "RATE_REMAINING_FLOOR": "38",
         "COST_PER_DELETE": "0.01",
         "COST_PER_READ": "0.001"
       }

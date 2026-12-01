@@ -38,7 +38,8 @@ function cfg(env) {
     maxPer15: Math.max(1, int(env.MAX_PER_15MIN, 5)),
     activeHours: env.ACTIVE_HOURS || "",
     tz: env.TIMEZONE || "UTC",
-    floor: int(env.RATE_REMAINING_FLOOR, 45),
+    floor: int(env.RATE_REMAINING_FLOOR, Math.max(0, 48 - Math.max(1, int(env.MAX_PER_15MIN, 5)))),
+    paceMode: env.PACE_MODE === "cap" ? "cap" : "spread",
     publicUrl: (env.PUBLIC_URL || "").replace(/\/$/, ""),
     deleteCost: num(env.COST_PER_DELETE, 0.01),
     readCost: num(env.COST_PER_READ, 0.001),
@@ -114,6 +115,14 @@ function isActive(c, t) {
 function nextActive(c, t) { for (let i = 1; i <= 24 * 12; i++) { const tt = t + i * 5 * MIN; if (isActive(c, tt)) return tt; } return t + 5 * MIN; }
 function activeFraction(c) { const h = hours(c); if (!h || h[0] === h[1]) return 1; return (h[0] < h[1] ? h[1] - h[0] : 24 - h[0] + h[1]) / 24; }
 
+// Average gap between deletes. "spread": stretch n deletes over TARGET_DAYS (never faster than the cap).
+// "cap": run at MAX_PER_15MIN; TARGET_DAYS is only an upper bound.
+function baseGap(c, n) {
+  const capGap = (15 * MIN) / c.maxPer15;
+  if (c.paceMode === "cap") return capGap;
+  return Math.max((c.targetDays * 86400e3 * activeFraction(c)) / Math.max(n, 1), capGap);
+}
+
 class AuthError extends Error {}
 
 // ---------------------------------------------------------------- worker
@@ -154,6 +163,7 @@ export default {
         case "POST /api/pause": return json(await stub.pause("Paused by operator"));
         case "POST /api/resume": return json(await stub.resume());
         case "POST /api/cancel": return json(await stub.cancel());
+        case "POST /api/reset": return json(await stub.resetQueue(body.confirm));
         case "GET /api/log.csv":
           return new Response(await stub.logCsv(), {
             headers: { "content-type": "text/csv; charset=utf-8", "content-disposition": `attachment; filename="deleted-${c.username}.csv"` },
@@ -319,11 +329,11 @@ export class Cleaner extends DurableObject {
     if (!n) return { error: "Nothing to delete" };
     if (confirm !== `DELETE ${n}`) return { error: `Type exactly: DELETE ${n}` };
     const c = this.c;
-    const base = Math.max((c.targetDays * 86400e3 * activeFraction(c)) / n, (15 * MIN) / c.maxPer15);
+    const base = baseGap(c, n);
     this.kset("run", { started_at: now(), total: n, base_ms: Math.round(base) });
     this.kset("consec", 0);
     this.setPhase("running");
-    this.log("info", `Run started: ${n} to delete, avg gap ${(base / 1000).toFixed(0)}s, target ${c.targetDays}d`);
+    this.log("info", `Run started: ${n} to delete, avg gap ${(base / 1000).toFixed(0)}s, pace ${c.paceMode}, cap ${c.maxPer15}/15min`);
     await this.schedule(now() + 5000);
     return { ok: true };
   }
@@ -345,6 +355,22 @@ export class Cleaner extends DurableObject {
     await this.schedule(now() + 5000);
     return { ok: true };
   }
+  // Wipe the queue (pending/failed/kept/in-flight) and run state. Keeps: posts already deleted
+  // (audit log), tokens + pinned user, rate-limit memory (reqs, rl). Next step: Sync.
+  async resetQueue(confirm) {
+    const p = this.phase();
+    if (!["idle", "ready", "done", "paused", "halted"].includes(p)) return { error: `Pause first (currently ${p})` };
+    if (confirm !== "RESET") return { error: "Type exactly: RESET" };
+    await this.unschedule();
+    const n = this.sql.exec("SELECT count(*) n FROM posts WHERE status!='deleted'").one().n;
+    this.sql.exec("DELETE FROM posts WHERE status!='deleted'");
+    for (const k of ["inv", "run", "consec", "archive_imported", "resume_to", "next_at"]) this.sql.exec("DELETE FROM kv WHERE k=?", k);
+    this.setPhase("idle", "Queue reset — run Sync");
+    const kept = this.sql.exec("SELECT count(*) n FROM posts").one().n;
+    this.log("warn", `Queue reset by operator: removed ${n} queued rows; kept ${kept} deleted-post log entries`);
+    return { ok: true, removed: n };
+  }
+
   async cancel() {
     await this.unschedule();
     this.sql.exec("UPDATE posts SET status='pending' WHERE status='in_flight'");
@@ -386,6 +412,11 @@ export class Cleaner extends DurableObject {
 
   async inventoryTick() {
     const inv = this.kget("inv"), user = this.kget("user");
+    if (inv.pages === 0 && !inv.next) {
+      const me = await this.xfetch("GET", "/2/users/me?user.fields=public_metrics", this.kget("auth_fail", 0) > 0);
+      const tc = me.body?.data?.public_metrics?.tweet_count;
+      if (me.status === 200 && tc != null) { user.tweet_count = tc; this.kset("user", user); this.log("info", `Profile count now ${tc}`); }
+    }
     const q = new URLSearchParams({ max_results: "100", "tweet.fields": "created_at,referenced_tweets" });
     if (inv.next) q.set("pagination_token", inv.next);
     const r = await this.xfetch("GET", `/2/users/${user.id}/tweets?${q}`, (this.kget("auth_fail", 0)) > 0);
@@ -490,16 +521,17 @@ export class Cleaner extends DurableObject {
     const all = this.sql.exec("SELECT count(*) n FROM posts").one().n;
     const remaining = tot("pending") + tot("in_flight");
     const run = this.kget("run"), user = this.kget("user"), inv = this.kget("inv");
-    const base = run?.base_ms || Math.max((c.targetDays * 86400e3 * activeFraction(c)) / Math.max(remaining, 1), (15 * MIN) / c.maxPer15);
-    const gap = user?.tweet_count != null && inv?.done ? user.tweet_count - all : null;
+    const base = run?.base_ms || baseGap(c, remaining);
+    const live = all - tot("deleted");
+    const gap = user?.tweet_count != null && inv?.done && this.phase() === "ready" ? user.tweet_count - live : null;
     return {
       phase: this.phase(), reason: this.kget("reason"), user, inv, run,
       next_at: this.kget("next_at"), rl: this.kget("rl"),
-      counts, all, remaining, deleted: tot("deleted"), failed: tot("failed"), keep: tot("keep"),
+      counts, all, live, remaining, deleted: tot("deleted"), failed: tot("failed"), keep: tot("keep"),
       eta: remaining ? now() + (remaining * base) / activeFraction(c) : null,
       cost: { reads_spent: +((inv?.fetched || 0) * c.readCost).toFixed(3), deletes_to_go: +(remaining * c.deleteCost).toFixed(2), per_delete: c.deleteCost },
       gap, archive_imported: this.kget("archive_imported", false),
-      config: { keepOldest: c.keepOldest, targetDays: c.targetDays, maxPer15: c.maxPer15, activeHours: c.activeHours || "24h", tz: c.tz, username: c.username },
+      config: { keepOldest: c.keepOldest, targetDays: c.targetDays, maxPer15: c.maxPer15, paceMode: c.paceMode, activeHours: c.activeHours || "24h", tz: c.tz, username: c.username },
       confirm_phrase: `DELETE ${remaining}`,
       kept: this.sql.exec("SELECT id, created_at, kind, text FROM posts WHERE status='keep' ORDER BY idp ASC").toArray(),
       failures: this.sql.exec("SELECT id, kind, error FROM posts WHERE status='failed' ORDER BY idp DESC LIMIT 20").toArray(),
@@ -569,16 +601,17 @@ async function load(){
  $('deleted').textContent=S.deleted;$('remaining').textContent=S.remaining;$('failed').textContent=S.failed;$('keep').textContent=S.keep;
  const tot=S.deleted+S.remaining+S.failed;$('bar').style.width=(tot?100*S.deleted/tot:0)+'%';
  $('eta').textContent=S.remaining?'ETA ≈ '+fmt(S.eta):'';$('next').textContent=S.next_at?'next action '+fmt(S.next_at):'';
- $('meta').textContent='target '+S.config.targetDays+'d · max '+S.config.maxPer15+'/15min · hours '+S.config.activeHours+' '+S.config.tz+(S.rl?' · X remaining '+S.rl.remaining+'/'+S.rl.limit:'')+(S.inv?' · inventory '+S.inv.fetched+' posts / '+S.inv.pages+' pages':'')+' · reads ≈ $'+S.cost.reads_spent;
+ $('meta').textContent=(S.config.paceMode==='cap'?'pace: cap (≤'+S.config.targetDays+'d)':'pace: spread '+S.config.targetDays+'d')+' · max '+S.config.maxPer15+'/15min · hours '+S.config.activeHours+' '+S.config.tz+(S.rl?' · X remaining '+S.rl.remaining+'/'+S.rl.limit:'')+(S.inv?' · inventory '+S.inv.fetched+' posts / '+S.inv.pages+' pages':'')+' · reads ≈ $'+S.cost.reads_spent;
  const rs=$('reason');if(S.reason&&!['running','done'].includes(S.phase)){rs.textContent=S.reason;rs.classList.remove('hide');rs.classList.toggle('bad',['halted','needs_reconnect'].includes(S.phase));}else rs.classList.add('hide');
  const a=$('actions');a.innerHTML='';const p=S.phase;
  if(['idle','ready','done'].includes(p))a.append(btn(S.all?'Re-sync posts':'1 · Sync posts from X',()=>api('inventory'),S.all?'':'pri'));
  if(p==='running'||p==='inventory')a.append(btn('Pause',()=>api('pause')));
  if(p==='paused'||p==='halted')a.append(btn(p==='halted'?'Resume (I checked the account)':'Resume',()=>{if(p!=='halted'||confirm('X returned an account-level error. Resume only after checking the account is healthy.'))api('resume')},'pri'));
  if(p==='needs_reconnect'){const l=document.createElement('a');l.href='/auth/login';l.className='btn pri';l.textContent='Reconnect X';a.append(l);}
+ if(['idle','ready','done','paused','halted'].includes(p)&&(S.all-S.deleted)>0)a.append(btn('Reset queue',()=>{const v=prompt('Reset wipes the queue (pending/failed/kept) and run state. Deleted-post log, sign-in and rate-limit memory are kept. Then run Sync again.\n\nType RESET to confirm:');if(v!==null)api('reset',{confirm:v.trim()})},'dng'));
  if(['running','paused','halted'].includes(p))a.append(btn('Cancel run',()=>{if(confirm('Cancel the run? Progress is kept; you must confirm again to restart.'))api('cancel')},'dng'));
  const cb=$('confirmBox');if(['ready','done'].includes(p)&&S.remaining>0){cb.classList.remove('hide');$('confirm').placeholder=S.confirm_phrase;$('estCost').textContent='$'+S.cost.deletes_to_go+' ('+S.remaining+' × $'+S.cost.per_delete+')';}else cb.classList.add('hide');
- const g=$('gapBox');if(S.gap&&S.gap>0){g.classList.remove('hide');g.textContent='Profile reports '+S.user.tweet_count+' posts but sync found '+S.all+' ('+S.gap+' missing). If the missing ones are old, the "keep oldest" set may be wrong — import the archive before starting.'+(S.archive_imported?' Archive already imported.':'');}else g.classList.add('hide');
+ const g=$('gapBox');if(S.gap&&S.gap>0){g.classList.remove('hide');g.textContent='Profile reports '+S.user.tweet_count+' posts but sync found '+S.live+' ('+S.gap+' missing). If the missing ones are old, the "keep oldest" set may be wrong — import the archive before starting.'+(S.archive_imported?' Archive already imported.':'');}else g.classList.add('hide');
  $('kept').innerHTML='';for(const k of S.kept){const li=document.createElement('li');li.textContent=(k.created_at||'').slice(0,10)+' · '+k.kind+' · '+(k.text||'').slice(0,90);$('kept').append(li);}
  $('events').innerHTML='';for(const e of S.events){const d=document.createElement('div');d.className='e-'+e.level;d.textContent=new Date(e.ts).toLocaleString()+'  '+e.msg;$('events').append(d);}
 }

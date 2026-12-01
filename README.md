@@ -27,6 +27,7 @@ Paced deletion of an X account's posts, using only the official X API v2 with OA
 3. Check the **Kept** list (the N oldest originals). If the sync found fewer posts than the profile count, import `data/tweets.js` from the X archive first.
 4. Type `DELETE <n>` to start.
 5. Monitor, pause, resume or cancel from the dashboard. Export the deletion log as CSV at `/api/log.csv`.
+6. **Reset queue** (type `RESET`) if posts changed outside the tool, e.g. X removed some. It wipes pending/failed/kept rows and run state, and keeps the deleted-post log, sign-in and rate-limit memory. Then sync again; the kept set is recomputed from posts that still exist.
 
 ## Config
 
@@ -35,11 +36,12 @@ Paced deletion of an X account's posts, using only the official X API v2 with OA
 | `ALLOWED_X_USERNAME` | — | Only this account can sign in |
 | `PUBLIC_URL` | — | e.g. `https://temp.ayomide.co`. The callback is `${PUBLIC_URL}/auth/callback` |
 | `KEEP_OLDEST` | `10` | Oldest original posts to keep (reposts excluded) |
-| `TARGET_DAYS` | `7` | Spread the run over this many days |
+| `PACE_MODE` | `spread` | `spread`: stretch the run over `TARGET_DAYS`. `cap`: run at `MAX_PER_15MIN`; `TARGET_DAYS` is only an upper bound |
+| `TARGET_DAYS` | `7` | Spread the run over this many days (spread mode) |
 | `MAX_PER_15MIN` | `5` | Hard cap on deletes per rolling 15 min |
 | `ACTIVE_HOURS` | `07-23` | Local hours to run in; empty means 24h |
 | `TIMEZONE` | `Africa/Lagos` | IANA timezone for `ACTIVE_HOURS` |
-| `RATE_REMAINING_FLOOR` | `45` | Wait for the window reset if X reports fewer remaining than this |
+| `RATE_REMAINING_FLOOR` | `48 - MAX_PER_15MIN` | Wait for the window reset if X reports fewer remaining than this |
 | `COST_PER_DELETE` / `COST_PER_READ` | `0.01` / `0.001` | Used only for the dashboard cost estimate |
 | `X_API_BASE` | `https://api.x.com` | **Dev/test only** (mock server) |
 
