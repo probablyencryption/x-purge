@@ -33,7 +33,7 @@ Paced deletion of an X account's posts, using only the official X API v2 with OA
 
 | Var | Default | Meaning |
 |---|---|---|
-| `ALLOWED_X_USERNAME` | — | Only this account can sign in |
+| `ALLOWED_X_USERNAME` | — | **Secret.** Only this account can sign in; never rendered on public pages |
 | `PUBLIC_URL` | — | e.g. `https://temp.ayomide.co`. The callback is `${PUBLIC_URL}/auth/callback` |
 | `KEEP_OLDEST` | `10` | Oldest original posts to keep (reposts excluded) |
 | `PACE_MODE` | `spread` | `spread`: stretch the run over `TARGET_DAYS`. `cap`: run at `MAX_PER_15MIN`; `TARGET_DAYS` is only an upper bound |
@@ -43,9 +43,11 @@ Paced deletion of an X account's posts, using only the official X API v2 with OA
 | `TIMEZONE` | `Africa/Lagos` | IANA timezone for `ACTIVE_HOURS` |
 | `RATE_REMAINING_FLOOR` | `48 - MAX_PER_15MIN` | Wait for the window reset if X reports fewer remaining than this |
 | `COST_PER_DELETE` / `COST_PER_READ` | `0.01` / `0.001` | Used only for the dashboard cost estimate |
+| `AUTH_FAIL_LIMIT` / `AUTH_FAIL_WINDOW_MIN` | `10` / `15` | Sign-in starts + failures per IP per window before HTTP 429 |
+| `AUTH_BLOCK_LIMIT` / `AUTH_BLOCK_HOURS` | `30` / `24` | Attempts per IP in 24h before that IP is blocked (HTTP 403) for this many hours |
 | `X_API_BASE` | `https://api.x.com` | **Dev/test only** (mock server) |
 
-Secrets: `X_CLIENT_ID`, `X_CLIENT_SECRET`, `TOKEN_ENC_KEY` (32 random bytes, base64url), `SESSION_SECRET`.
+Secrets: `ALLOWED_X_USERNAME`, `X_CLIENT_ID`, `X_CLIENT_SECRET`, `TOKEN_ENC_KEY` (32 random bytes, base64url), `SESSION_SECRET`.
 
 ## X App setup (developer console of the target account)
 
@@ -62,6 +64,7 @@ npm i
 # 2. secrets
 openssl rand -base64 32 | tr '+/' '-_' | tr -d '=' | npx wrangler secret put TOKEN_ENC_KEY --env <slug>
 openssl rand -hex 32 | npx wrangler secret put SESSION_SECRET --env <slug>
+npx wrangler secret put ALLOWED_X_USERNAME --env <slug>
 npx wrangler secret put X_CLIENT_ID --env <slug>
 npx wrangler secret put X_CLIENT_SECRET --env <slug>
 # 3. ship

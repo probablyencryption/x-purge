@@ -16,7 +16,6 @@
       "routes": [{ "pattern": "temp.ayomide.co", "custom_domain": true }],
       "durable_objects": { "bindings": [{ "name": "CLEANER", "class_name": "Cleaner" }] },
       "vars": {
-        "ALLOWED_X_USERNAME": "MannuFerrero",
         "PUBLIC_URL": "https://temp.ayomide.co",
         "KEEP_OLDEST": "10",
         "TARGET_DAYS": "7",
@@ -26,10 +25,15 @@
         "TIMEZONE": "Africa/Lagos",
         "RATE_REMAINING_FLOOR": "38",
         "COST_PER_DELETE": "0.01",
-        "COST_PER_READ": "0.001"
+        "COST_PER_READ": "0.001",
+        "AUTH_FAIL_LIMIT": "10",
+        "AUTH_FAIL_WINDOW_MIN": "15",
+        "AUTH_BLOCK_LIMIT": "30",
+        "AUTH_BLOCK_HOURS": "24"
       }
       // secrets (wrangler secret put <NAME> --env mannuferrero):
-      //   X_CLIENT_ID  X_CLIENT_SECRET  TOKEN_ENC_KEY  SESSION_SECRET
+      //   ALLOWED_X_USERNAME  X_CLIENT_ID  X_CLIENT_SECRET  TOKEN_ENC_KEY  SESSION_SECRET
+      // ALLOWED_X_USERNAME is a secret so the target handle never appears in this public repo.
     }
   }
 }

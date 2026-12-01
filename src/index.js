@@ -40,6 +40,12 @@ function cfg(env) {
     tz: env.TIMEZONE || "UTC",
     floor: int(env.RATE_REMAINING_FLOOR, Math.max(0, 48 - Math.max(1, int(env.MAX_PER_15MIN, 5)))),
     paceMode: env.PACE_MODE === "cap" ? "cap" : "spread",
+    guard: {
+      failLimit: Math.max(1, int(env.AUTH_FAIL_LIMIT, 10)),      // attempts per window before throttling
+      windowMs: Math.max(1, num(env.AUTH_FAIL_WINDOW_MIN, 15)) * MIN,
+      blockLimit: Math.max(1, int(env.AUTH_BLOCK_LIMIT, 30)),    // attempts per 24h before blocking the IP
+      blockMs: Math.max(1, num(env.AUTH_BLOCK_HOURS, 24)) * 3600e3,
+    },
     publicUrl: (env.PUBLIC_URL || "").replace(/\/$/, ""),
     deleteCost: num(env.COST_PER_DELETE, 0.01),
     readCost: num(env.COST_PER_READ, 0.001),
@@ -132,13 +138,33 @@ export default {
     const c = cfg(env);
     const stub = env.CLEANER.get(env.CLEANER.idFromName(DO_NAME));
     const missing = ["X_CLIENT_ID", "X_CLIENT_SECRET", "TOKEN_ENC_KEY", "SESSION_SECRET", "ALLOWED_X_USERNAME", "PUBLIC_URL"].filter((k) => !env[k]);
+    const ip = req.headers.get("cf-connecting-ip") || "unknown";
     try {
-      if (url.pathname === "/auth/login") return missing.length ? text(`Missing config: ${missing.join(", ")}`, 500) : login(env, c);
-      if (url.pathname === "/auth/callback") return callback(req, env, c, stub);
+      // A valid operator session is never throttled; everyone else goes through the per-IP guard.
+      const sess = await verifyTok(env.SESSION_SECRET, getCookie(req, "sess"));
+      if (!sess) {
+        const g = await stub.guard(ip);
+        if (!g.ok) {
+          if (g.status === 429) await stub.recordAttempt(ip, "request while throttled");
+          const secs = Math.max(1, Math.ceil((g.retry - now()) / 1000));
+          return new Response(g.status === 403 ? "Access blocked." : "Too many attempts. Try again later.",
+            { status: g.status, headers: { "content-type": "text/plain; charset=utf-8", "retry-after": String(secs), "cache-control": "no-store" } });
+        }
+      }
+      if (url.pathname === "/auth/login") {
+        if (missing.length) return text("Service not configured.", 503);
+        await stub.recordAttempt(ip, "sign-in started");
+        return login(env, c);
+      }
+      if (url.pathname === "/auth/callback") {
+        const res = await callback(req, env, c, stub);
+        if (res.status >= 400) await stub.recordAttempt(ip, `sign-in failed (${res.status})`);
+        else await stub.clearAttempts(ip);
+        return res;
+      }
       if (url.pathname === "/auth/logout" && req.method === "POST")
         return new Response(null, { status: 303, headers: { location: "/", "set-cookie": setCookie("sess", "", 0) } });
 
-      const sess = await verifyTok(env.SESSION_SECRET, getCookie(req, "sess"));
       if (url.pathname === "/") {
         const nonce = randB64u(16);
         return new Response(page(!!sess, c, nonce, missing), {
@@ -150,7 +176,7 @@ export default {
         });
       }
       if (!url.pathname.startsWith("/api/")) return text("Not found", 404);
-      if (!sess) return json({ error: "unauthorized" }, 401);
+      if (!sess) { await stub.recordAttempt(ip, "unauthorized API call"); return json({ error: "unauthorized" }, 401); }
       if (!(await stub.isOwner(sess.uid))) return json({ error: "forbidden" }, 403);
       if (req.method !== "GET" && req.headers.get("x-cleaner") !== "1") return json({ error: "bad request" }, 400);
 
@@ -166,7 +192,7 @@ export default {
         case "POST /api/reset": return json(await stub.resetQueue(body.confirm));
         case "GET /api/log.csv":
           return new Response(await stub.logCsv(), {
-            headers: { "content-type": "text/csv; charset=utf-8", "content-disposition": `attachment; filename="deleted-${c.username}.csv"` },
+            headers: { "content-type": "text/csv; charset=utf-8", "content-disposition": `attachment; filename="deleted-posts.csv"` },
           });
       }
       return json({ error: "not found" }, 404);
@@ -210,7 +236,7 @@ async function callback(req, env, c, stub) {
       method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", authorization: basicAuth(env) },
       body: new URLSearchParams({ token: t.refresh_token, token_type_hint: "refresh_token" }),
     }).catch(() => {});
-    return text(`@${u.username} is not allowed on this deployment.`, 403);
+    return text("This X account is not authorized for this deployment.", 403);
   }
   const res = await stub.linkAccount({
     tokens: { access: t.access_token, refresh: t.refresh_token, exp: now() + (t.expires_in || 7200) * 1000 },
@@ -237,6 +263,9 @@ export class Cleaner extends DurableObject {
         error TEXT, origin TEXT, deleted_at INTEGER);
       CREATE INDEX IF NOT EXISTS posts_status ON posts(status, idp);
       CREATE TABLE IF NOT EXISTS events (ts INTEGER, level TEXT, msg TEXT);
+      CREATE TABLE IF NOT EXISTS auth_attempts (ip TEXT NOT NULL, ts INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS auth_attempts_ip ON auth_attempts(ip, ts);
+      CREATE TABLE IF NOT EXISTS ip_blocks (ip TEXT PRIMARY KEY, until INTEGER NOT NULL);
     `);
   }
 
@@ -251,11 +280,36 @@ export class Cleaner extends DurableObject {
   async schedule(ts) { this.kset("next_at", ts); await this.ctx.storage.setAlarm(ts); }
   async unschedule() { this.kset("next_at", null); await this.ctx.storage.deleteAlarm(); }
 
+  // -------- per-IP guard for unauthenticated traffic
+  guard(ip) {
+    const g = this.c.guard, t = now();
+    const b = this.sql.exec("SELECT until FROM ip_blocks WHERE ip=?", ip).toArray()[0];
+    if (b && b.until > t) return { ok: false, status: 403, retry: b.until };
+    const r = this.sql.exec("SELECT count(*) n, min(ts) first FROM auth_attempts WHERE ip=? AND ts>?", ip, t - g.windowMs).one();
+    if (r.n >= g.failLimit) return { ok: false, status: 429, retry: r.first + g.windowMs };
+    return { ok: true };
+  }
+  recordAttempt(ip, why) {
+    const g = this.c.guard, t = now();
+    this.sql.exec("DELETE FROM auth_attempts WHERE ts < ?", t - 24 * 3600e3);
+    this.sql.exec("DELETE FROM ip_blocks WHERE until < ?", t);
+    this.sql.exec("INSERT INTO auth_attempts VALUES(?,?)", ip, t);
+    const day = this.sql.exec("SELECT count(*) n FROM auth_attempts WHERE ip=?", ip).one().n;
+    const win = this.sql.exec("SELECT count(*) n FROM auth_attempts WHERE ip=? AND ts>?", ip, t - g.windowMs).one().n;
+    if (day >= g.blockLimit) {
+      this.sql.exec("INSERT INTO ip_blocks VALUES(?,?) ON CONFLICT(ip) DO UPDATE SET until=excluded.until", ip, t + g.blockMs);
+      this.log("error", `Blocked IP ${ip} for ${Math.round(g.blockMs / 3600e3)}h after ${day} attempts in 24h (last: ${why})`);
+    } else if (win === g.failLimit) {
+      this.log("warn", `Throttled IP ${ip}: ${win} attempts in ${Math.round(g.windowMs / MIN)} min (last: ${why})`);
+    }
+  }
+  clearAttempts(ip) { this.sql.exec("DELETE FROM auth_attempts WHERE ip=?", ip); }
+
   // -------- auth
   isOwner(uid) { const u = this.kget("user"); return !!u && u.id === uid; }
   async linkAccount({ tokens, user }) {
     const pinned = this.kget("user");
-    if (pinned && pinned.id !== user.id) return { error: "This deployment is pinned to a different X account." };
+    if (pinned && pinned.id !== user.id) return { error: "This X account is not authorized for this deployment." };
     this.kset("user", { ...user, connected_at: now() });
     await this.saveTokens(tokens);
     this.kset("auth_fail", 0);
@@ -415,7 +469,7 @@ export class Cleaner extends DurableObject {
     if (inv.pages === 0 && !inv.next) {
       const me = await this.xfetch("GET", "/2/users/me?user.fields=public_metrics", this.kget("auth_fail", 0) > 0);
       const tc = me.body?.data?.public_metrics?.tweet_count;
-      if (me.status === 200 && tc != null) { user.tweet_count = tc; this.kset("user", user); this.log("info", `Profile count now ${tc}`); }
+      if (me.status === 200 && tc != null) { user.tweet_count = tc; if (me.body.data.username) user.username = me.body.data.username; this.kset("user", user); this.log("info", `Profile count now ${tc}`); }
     }
     const q = new URLSearchParams({ max_results: "100", "tweet.fields": "created_at,referenced_tweets" });
     if (inv.next) q.set("pagination_token", inv.next);
@@ -549,7 +603,7 @@ export class Cleaner extends DurableObject {
 // ---------------------------------------------------------------- dashboard
 function page(authed, c, nonce, missing) {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="robots" content="noindex,nofollow"><title>x-purge · @${c.username}</title>
+<meta name="robots" content="noindex,nofollow"><title>x-purge</title>
 <style>
 :root{--bg:#0b0d10;--fg:#e8eaed;--mut:#8b929b;--line:#1f242b;--card:#12161b;--acc:#4da3ff;--ok:#3ecf8e;--warn:#f5a524;--bad:#ff5d5d}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif}
@@ -568,9 +622,9 @@ input{background:#0b0d10;border:1px solid #2a313a;color:var(--fg);border-radius:
 .e-warn{color:var(--warn)}.e-error{color:var(--bad)}.note{border-left:3px solid var(--warn);padding-left:10px}.bad{border-left-color:var(--bad)}
 ol{padding-left:20px;margin:6px 0}li{margin:3px 0}.hide{display:none}
 </style></head><body><main>
-<div class="row sp"><h1>x-purge <span class="mut">@${c.username}</span></h1><span id="phase" class="pill">…</span></div>
-${missing.length ? `<div class="card note bad">Missing config: ${missing.join(", ")}</div>` : ""}
-${!authed ? `<div class="card"><p>Sign in with the X account <b>@${c.username}</b>. Any other account is rejected.</p><a class="btn pri" href="/auth/login">Sign in with X</a></div>` : `
+<div class="row sp"><h1>x-purge <span class="mut" id="who"></span></h1><span id="phase" class="pill">…</span></div>
+${missing.length ? `<div class="card note bad">Service not configured.</div>` : ""}
+${!authed ? `<div class="card"><p>Sign in with the authorized X account for this deployment. Unauthorized accounts are rejected, and repeated failed attempts are rate-limited and then blocked.</p><a class="btn pri" href="/auth/login">Sign in with X</a></div>` : `
 <div id="reason" class="card note hide"></div>
 <div class="card"><div class="grid">
 <div><div class="k">Deleted</div><div class="v" id="deleted">–</div></div>
@@ -597,7 +651,7 @@ async function api(p,b){const r=await fetch('/api/'+p,{method:'POST',headers:{'c
 function btn(label,fn,cls){const b=document.createElement('button');b.textContent=label;if(cls)b.className=cls;b.onclick=fn;return b;}
 async function load(){
  const r=await fetch('/api/status');if(r.status===401){location.reload();return;}S=await r.json();
- $('phase').textContent=S.phase.replace('_',' ');$('phase').className='pill p-'+S.phase;
+ $('who').textContent=S.user?('@'+S.user.username):'';$('phase').textContent=S.phase.replace('_',' ');$('phase').className='pill p-'+S.phase;
  $('deleted').textContent=S.deleted;$('remaining').textContent=S.remaining;$('failed').textContent=S.failed;$('keep').textContent=S.keep;
  const tot=S.deleted+S.remaining+S.failed;$('bar').style.width=(tot?100*S.deleted/tot:0)+'%';
  $('eta').textContent=S.remaining?'ETA ≈ '+fmt(S.eta):'';$('next').textContent=S.next_at?'next action '+fmt(S.next_at):'';
